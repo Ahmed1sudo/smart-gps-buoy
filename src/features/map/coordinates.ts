@@ -49,3 +49,32 @@ export function formatHemisphere(value: number, field: CoordinateField, digits =
 export function formatPair(lat: number, lng: number, digits = 5) {
   return `${formatDecimal(lat, digits)}, ${formatDecimal(lng, digits)}`
 }
+
+/** 23° 42' 00.0" N */
+export function formatDms(value: number, field: CoordinateField) {
+  const hemi = field === 'latitude' ? (value >= 0 ? 'N' : 'S') : value >= 0 ? 'E' : 'W'
+  const abs = Math.abs(value)
+  let d = Math.floor(abs)
+  let m = Math.floor((abs - d) * 60)
+  let s = Math.round(((abs - d) * 60 - m) * 600) / 10
+  if (s >= 60) {
+    s = 0
+    m += 1
+  }
+  if (m >= 60) {
+    m = 0
+    d += 1
+  }
+  return `${d}° ${String(m).padStart(2, '0')}′ ${s.toFixed(1).padStart(4, '0')}″ ${hemi}`
+}
+
+/** Opens the position in Google Maps (no API key needed). */
+export function googleMapsUrl(lat: number, lng: number) {
+  return `https://www.google.com/maps/search/?api=1&query=${lat.toFixed(6)},${lng.toFixed(6)}`
+}
+
+/** Initial map view: the Muscat coastline with all three sample buoys visible. */
+export const MUSCAT_BOUNDS: [[number, number], [number, number]] = [
+  [23.575, 58.35],
+  [23.725, 58.73],
+]

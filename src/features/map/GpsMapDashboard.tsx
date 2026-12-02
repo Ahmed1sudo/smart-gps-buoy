@@ -1,47 +1,183 @@
-import { lazy, Suspense, useCallback, useId, useRef, useState, type FormEvent } from 'react'
-import BuoyGlyph from '../../components/common/BuoyGlyph'
+import { lazy, Suspense, useCallback, useId, useMemo, useRef, useState, type FormEvent } from 'react'
 import ErrorBoundary from '../../components/common/ErrorBoundary'
-import PageLoading from '../../components/common/PageLoading'
+import Icon from '../../components/icons/Icon'
 import { useClipboard } from '../../hooks/useClipboard'
 import { useReducedMotion } from '../../hooks/useReducedMotion'
-import { formatDecimal, formatHemisphere, formatPair, validateCoordinate } from './coordinates'
-import type { TileStatus, ViewRequest } from './MapView'
-import { SAMPLE_BUOYS } from './sampleBuoys'
+import type { BuoyTelemetry, ConnectionStatus, FixStatus } from '../telemetry/types'
+import { useTelemetry } from '../telemetry/useTelemetry'
+import { formatDecimal, formatDms, formatHemisphere, formatPair, googleMapsUrl, validateCoordinate } from './coordinates'
+import type { MapApi, TileStatus, ViewRequest } from './MapView'
 
 const MapView = lazy(() => import('./MapView'))
 
-type Selection = { kind: 'sample'; id: string } | { kind: 'custom' } | null
+type Selection = { kind: 'buoy'; id: string } | { kind: 'custom' } | null
 
-function DemoBadge({ className = '' }: { className?: string }) {
+const DEMO_NOTICE = 'Demo data — no live device connected'
+
+const CONNECTION_LABEL: Record<ConnectionStatus, string> = {
+  online: 'Online',
+  stale: 'Last report is old',
+  offline: 'Offline',
+  'no-device': 'No live device',
+}
+const FIX_LABEL: Record<FixStatus, string> = { 'no-fix': 'No fix', '2d': '2D fix', '3d': '3D fix' }
+
+function formatTime(iso: string | null) {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  return new Intl.DateTimeFormat('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Asia/Muscat',
+  }).format(d) + ' GST'
+}
+
+/* --------------------------------------------------------------------- */
+/* Small building blocks                                                  */
+/* --------------------------------------------------------------------- */
+
+function DemoNotice({ className = '' }: { className?: string }) {
   return (
-    <p
-      className={`type-label inline-flex items-center gap-2 rounded-full bg-buoy px-3.5 py-2 text-[0.85rem] text-ink shadow-md ${className}`}
-    >
-      <svg viewBox="0 0 20 20" className="h-4 w-4 shrink-0" aria-hidden="true">
-        <circle cx="10" cy="10" r="8.2" fill="none" stroke="currentColor" strokeWidth="2" />
-        <path d="M10 5.5v5.2M10 13.6v.9" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
-      </svg>
-      Demo data — no live device connected
+    <p className={`inline-flex items-center gap-2 rounded-lg bg-buoy px-3 py-2 text-[0.82rem] font-semibold text-ink shadow-lg ${className}`}>
+      <Icon name="info" size={16} className="shrink-0" />
+      {DEMO_NOTICE}
     </p>
   )
 }
 
-function MapUnavailable() {
+const TILE_STATE: Record<TileStatus, { text: string; dot: string }> = {
+  loading: { text: 'Loading basemap…', dot: 'bg-fog' },
+  ok: { text: 'Basemap online', dot: 'bg-ok' },
+  partial: { text: 'Some map tiles failed', dot: 'bg-warn' },
+  failed: { text: 'Basemap unavailable', dot: 'bg-alert' },
+}
+
+function SampleTag() {
+  return <span className="ml-1.5 rounded bg-buoy/15 px-1.5 py-0.5 align-middle text-[0.68rem] font-semibold text-buoy">Sample</span>
+}
+
+function Metric({ label, children, icon }: { label: string; children: React.ReactNode; icon: Parameters<typeof Icon>[0]['name'] }) {
   return (
-    <div className="flex h-full items-center justify-center bg-deep p-6 text-center">
-      <div className="max-w-sm">
-        <h2 className="type-heading text-xl text-foam">The map could not start</h2>
-        <p className="mt-2 font-serif text-mist">
-          Something went wrong while loading the map. The sample buoy positions are still listed in
-          the panel, and you can copy their coordinates.
-        </p>
-      </div>
+    <div className="rounded-xl bg-white/[0.04] p-3">
+      <dt className="t-label flex items-center gap-1.5 text-fog">
+        <Icon name={icon} size={14} />
+        {label}
+      </dt>
+      <dd className="mt-1 text-[0.92rem] text-paper">{children}</dd>
     </div>
   )
 }
 
+/* --------------------------------------------------------------------- */
+/* Telemetry card                                                         */
+/* --------------------------------------------------------------------- */
+function TelemetryCard({
+  buoy,
+  custom,
+  onCenter,
+}: {
+  buoy: BuoyTelemetry | null
+  custom: { lat: number; lng: number } | null
+  onCenter: () => void
+}) {
+  const { state: copyState, copy } = useClipboard()
+  const pos = buoy ?? custom
+  if (!pos) {
+    return (
+      <div className="panel p-5" aria-live="polite">
+        <p className="t-label text-fog">Telemetry</p>
+        <h2 className="t-h3 mt-1 text-paper">No buoy selected</h2>
+        <p className="t-small mt-2 text-mist">Choose a buoy from the fleet list, tap a marker, or enter coordinates.</p>
+      </div>
+    )
+  }
+  return (
+    <div className="panel p-4 sm:p-5" aria-live="polite">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="t-mono t-small text-fog">{buoy ? buoy.deviceId : 'Manual entry'}</p>
+          <h2 className="t-h3 text-paper">{buoy ? buoy.label : 'Your coordinates'}</h2>
+        </div>
+        {buoy?.isDemo && <span className="badge badge-demo shrink-0">Demo data</span>}
+      </div>
+
+      <div className="mt-4 rounded-xl bg-navy-950/70 p-3.5">
+        <p className="t-label text-fog">Last known position</p>
+        <dl className="t-mono mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-[0.95rem]">
+          <dt className="text-fog">Lat</dt>
+          <dd className="select-all text-paper">
+            {formatDecimal(pos.lat)} <span className="text-fog">({formatHemisphere(pos.lat, 'latitude')})</span>
+          </dd>
+          <dt className="text-fog">Lon</dt>
+          <dd className="select-all text-paper">
+            {formatDecimal(pos.lng)} <span className="text-fog">({formatHemisphere(pos.lng, 'longitude')})</span>
+          </dd>
+        </dl>
+        <p className="t-mono mt-2 text-[0.78rem] text-fog">
+          {formatDms(pos.lat, 'latitude')} · {formatDms(pos.lng, 'longitude')}
+        </p>
+      </div>
+
+      {buoy && (
+        <dl className="mt-3 grid grid-cols-2 gap-2">
+          <Metric label="Last update" icon="clock">
+            {formatTime(buoy.lastUpdate)}
+            {buoy.isDemo && <SampleTag />}
+          </Metric>
+          <Metric label="Connection" icon="signal">
+            <span className="inline-flex items-center gap-1.5">
+              <span className={`h-2 w-2 rounded-full ${buoy.connection === 'online' ? 'bg-ok' : buoy.connection === 'stale' ? 'bg-warn' : 'bg-fog'}`} aria-hidden="true" />
+              {CONNECTION_LABEL[buoy.connection]}
+            </span>
+          </Metric>
+          <Metric label="Battery" icon="battery">
+            {buoy.batteryPercent === null ? '—' : `${buoy.batteryPercent}%`}
+            {buoy.isDemo && <SampleTag />}
+            {buoy.batteryPercent !== null && (
+              <span className="mt-1.5 block h-1 overflow-hidden rounded-full bg-white/10" aria-hidden="true">
+                <span className="block h-full rounded-full bg-ocean-200" style={{ width: `${buoy.batteryPercent}%` }} />
+              </span>
+            )}
+          </Metric>
+          <Metric label="GPS fix" icon="gps-fix">
+            {buoy.fix ? FIX_LABEL[buoy.fix] : '—'}
+            {buoy.isDemo && <SampleTag />}
+          </Metric>
+        </dl>
+      )}
+
+      <div className="mt-4 flex flex-wrap gap-2">
+        <button type="button" className="btn btn-primary btn-sm" onClick={() => copy(formatPair(pos.lat, pos.lng))}>
+          <Icon name={copyState === 'copied' ? 'check' : 'copy'} size={16} />
+          {copyState === 'copied' ? 'Coordinates copied' : 'Copy coordinates'}
+        </button>
+        <a className="btn btn-secondary btn-sm" href={googleMapsUrl(pos.lat, pos.lng)} target="_blank" rel="noopener noreferrer">
+          <Icon name="external" size={16} />
+          Open in Google Maps
+          <span className="sr-only">(opens in a new tab)</span>
+        </a>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={onCenter}>
+          <Icon name="crosshair" size={16} />
+          Centre
+        </button>
+      </div>
+      <p role="status" className="t-small mt-2 min-h-5 text-alert">
+        {copyState === 'failed' && 'Couldn’t copy. Select the numbers above and copy them manually.'}
+      </p>
+    </div>
+  )
+}
+
+/* --------------------------------------------------------------------- */
+/* Dashboard                                                              */
+/* --------------------------------------------------------------------- */
 export default function GpsMapDashboard() {
   const reducedMotion = useReducedMotion()
+  const telemetry = useTelemetry()
+  const buoys = telemetry.buoys
   const [selection, setSelection] = useState<Selection>(null)
   const [custom, setCustom] = useState<{ lat: number; lng: number } | null>(null)
   const [latText, setLatText] = useState('')
@@ -49,306 +185,333 @@ export default function GpsMapDashboard() {
   const [errors, setErrors] = useState<{ lat: string | null; lng: string | null }>({ lat: null, lng: null })
   const [viewRequest, setViewRequest] = useState<ViewRequest | null>(null)
   const [tileStatus, setTileStatus] = useState<TileStatus>('loading')
+  const [noticeHidden, setNoticeHidden] = useState(false)
   const [retryKey, setRetryKey] = useState(0)
-  const [tileNoticeHidden, setTileNoticeHidden] = useState(false)
-  const { state: copyState, copy } = useClipboard()
+  const [night, setNight] = useState(false)
+  const [cursor, setCursor] = useState<{ lat: number; lng: number } | null>(null)
+  const api = useRef<MapApi | null>(null)
   const latRef = useRef<HTMLInputElement>(null)
   const lngRef = useRef<HTMLInputElement>(null)
-  const uid = useId()
   const requestKey = useRef(0)
+  const uid = useId()
 
-  const requestView = (lat: number, lng: number, zoom: number) => {
+  const request = useCallback((r: Omit<Extract<ViewRequest, { kind: 'point' }>, 'key' | 'kind'> | 'overview') => {
     requestKey.current += 1
-    setViewRequest({ kind: 'point', lat, lng, zoom, key: requestKey.current })
-  }
-
-  const selectBuoy = useCallback((id: string) => {
-    const b = SAMPLE_BUOYS.find((x) => x.id === id)
-    if (!b) return
-    setSelection({ kind: 'sample', id })
-    requestKey.current += 1
-    setViewRequest({ kind: 'point', lat: b.lat, lng: b.lng, zoom: 13, key: requestKey.current })
+    const wide = window.matchMedia('(min-width: 62rem)').matches
+    setViewRequest(
+      r === 'overview'
+        ? { kind: 'overview', key: requestKey.current }
+        : { kind: 'point', ...r, key: requestKey.current, offsetX: wide ? 200 : 0 },
+    )
   }, [])
 
-  const selectCustom = useCallback(() => {
-    setSelection({ kind: 'custom' })
-  }, [])
+  const selectBuoy = useCallback(
+    (id: string) => {
+      const b = buoys.find((x) => x.deviceId === id)
+      if (!b) return
+      setSelection({ kind: 'buoy', id })
+      request({ lat: b.lat, lng: b.lng, zoom: 13 })
+    },
+    [buoys, request],
+  )
 
-  const handleTileStatus = useCallback((s: TileStatus) => setTileStatus(s), [])
+  const selected = useMemo(
+    () => (selection?.kind === 'buoy' ? (buoys.find((b) => b.deviceId === selection.id) ?? null) : null),
+    [selection, buoys],
+  )
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault()
     const lat = validateCoordinate('latitude', latText)
     const lng = validateCoordinate('longitude', lngText)
     setErrors({ lat: lat.error, lng: lng.error })
-    if (lat.error) {
-      latRef.current?.focus()
-      return
-    }
-    if (lng.error) {
-      lngRef.current?.focus()
-      return
-    }
+    if (lat.error) return latRef.current?.focus()
+    if (lng.error) return lngRef.current?.focus()
     const point = { lat: lat.value!, lng: lng.value! }
     setCustom(point)
     setSelection({ kind: 'custom' })
-    requestView(point.lat, point.lng, 12)
+    request({ ...point, zoom: 12 })
   }
 
-  const resetView = () => {
-    requestKey.current += 1
-    setViewRequest({ kind: 'overview', key: requestKey.current })
+  const center = () => {
+    const p = selected ?? (selection?.kind === 'custom' ? custom : null)
+    if (p) request({ lat: p.lat, lng: p.lng, zoom: 13 })
   }
 
-  // What is currently selected, in one shape
-  const active =
-    selection?.kind === 'sample'
-      ? (() => {
-          const b = SAMPLE_BUOYS.find((x) => x.id === selection.id)!
-          return { title: b.label, note: `${b.area}. Sample position.`, lat: b.lat, lng: b.lng }
-        })()
-      : selection?.kind === 'custom' && custom
-        ? { title: 'Your coordinates', note: 'Entered manually.', lat: custom.lat, lng: custom.lng }
-        : null
+  const onReady = useCallback((a: MapApi) => {
+    api.current = a
+  }, [])
+  const onTileStatus = useCallback((s: TileStatus) => setTileStatus(s), [])
 
-  const latErrId = `${uid}-lat-err`
-  const lngErrId = `${uid}-lng-err`
-  const inputClass = (hasError: boolean) =>
-    `tabular mt-1.5 block h-12 w-full rounded-lg border-0 bg-abyss px-3.5 text-[1.05rem] text-foam placeholder:text-mist/70 shadow-[inset_0_0_0_1.5px] focus:outline-none focus-visible:outline-none focus:shadow-[inset_0_0_0_2.5px] ${
-      hasError ? 'shadow-alert focus:shadow-alert' : 'shadow-mist/35 focus:shadow-buoy'
+  const latErr = `${uid}-lat-err`
+  const lngErr = `${uid}-lng-err`
+  const input = (bad: boolean) =>
+    `t-mono mt-1.5 block h-12 w-full rounded-xl border-0 bg-navy-950 px-3.5 text-[1rem] text-paper placeholder:text-fog/70 shadow-[inset_0_0_0_1px] outline-none transition-shadow focus:shadow-[inset_0_0_0_2px] ${
+      bad ? 'shadow-alert focus:shadow-alert' : 'shadow-white/15 focus:shadow-buoy'
     }`
 
+  const tile = TILE_STATE[tileStatus]
+
+  const telemetryCard = (
+    <TelemetryCard buoy={selected} custom={selection?.kind === 'custom' ? custom : null} onCenter={center} />
+  )
+
   return (
-    <div className="grid flex-1 lg:h-[calc(100svh-4rem)] lg:grid-cols-[minmax(22rem,27rem)_minmax(0,1fr)]">
-      {/* ------------------ Map ------------------ */}
-      <div className="relative order-1 h-[clamp(20rem,56svh,40rem)] landscape:max-lg:h-[calc(100svh-4rem)] lg:order-2 lg:h-full">
-        <ErrorBoundary fallback={<MapUnavailable />}>
-          <Suspense fallback={<PageLoading label="Loading map…" className="h-full min-h-0 bg-deep" />}>
+    <div className="grid flex-1 lg:h-[calc(100svh-4rem)] lg:flex-none lg:grid-cols-[minmax(21rem,25rem)_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)]">
+      {/* =============================== Map =============================== */}
+      <section aria-label="Map" className={`relative order-1 ${night ? 'chart-night' : ''} h-[clamp(22rem,58svh,42rem)] landscape:max-lg:h-[calc(100svh-4rem)] lg:order-2 lg:h-full`}>
+        <ErrorBoundary
+          fallback={
+            <div className="flex h-full items-center justify-center bg-navy-900 p-6 text-center">
+              <p className="t-body max-w-sm text-mist">The map could not start. The fleet list and coordinates still work.</p>
+            </div>
+          }
+        >
+          <Suspense
+            fallback={
+              <div role="status" className="flex h-full items-center justify-center gap-3 bg-navy-900 text-fog">
+                <svg className="spinner h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" stroke="currentColor" strokeOpacity=".25" strokeWidth="2" />
+                  <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+                <span className="t-label">Loading map…</span>
+              </div>
+            }
+          >
             <MapView
-              buoys={SAMPLE_BUOYS}
-              selectedId={selection?.kind === 'sample' ? selection.id : null}
+              buoys={buoys}
+              selectedId={selection?.kind === 'buoy' ? selection.id : null}
               customPoint={custom}
               customSelected={selection?.kind === 'custom'}
               viewRequest={viewRequest}
               reducedMotion={reducedMotion}
               retryKey={retryKey}
               onSelectBuoy={selectBuoy}
-              onSelectCustom={selectCustom}
-              onTileStatus={handleTileStatus}
+              onSelectCustom={() => setSelection({ kind: 'custom' })}
+              onTileStatus={onTileStatus}
+              onCursor={setCursor}
+              onReady={onReady}
             />
           </Suspense>
         </ErrorBoundary>
 
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-[600] flex justify-center p-3 sm:justify-start">
-          <DemoBadge />
-        </div>
+        {/* basemap unavailable: never pass off a blank background as a map */}
+        {tileStatus === 'failed' && (
+          <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-[400] bg-[repeating-linear-gradient(135deg,rgb(194_204_213/0.05)_0_2px,transparent_2px_14px)]" />
+        )}
 
-        {tileStatus === 'failed' && !tileNoticeHidden && (
-          <div
-            role="alert"
-            className="absolute bottom-3 left-3 right-16 z-[600] mx-auto max-w-md rounded-xl bg-abyss/95 p-3 shadow-xl ring-1 ring-mist/25 sm:bottom-6 sm:p-4"
-          >
-            <p className="type-label text-foam">Map tiles could not load</p>
-            <p className="mt-1 hidden font-serif text-[0.97rem] leading-snug text-mist sm:block">
-              Check your internet connection. Markers, coordinates and copying still work on the
-              blank chart.
-            </p>
-            <p className="mt-0.5 font-serif text-[0.9rem] leading-snug text-mist sm:hidden">
-              Markers and coordinates still work.
-            </p>
-            <div className="mt-2 flex flex-wrap gap-2 sm:mt-3">
-              <button
-                type="button"
-                className="btn btn-line min-h-11 px-4 py-2 text-sm"
-                onClick={() => setRetryKey((k) => k + 1)}
-              >
-                Try again
+        {/* top overlays */}
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-[600] flex items-start justify-between gap-2 p-3">
+          {telemetry.isDemo ? <DemoNotice className="pointer-events-auto max-w-[70%]" /> : <span />}
+          <div className="pointer-events-auto flex flex-col items-end gap-2">
+            <span role="status" className="t-label flex items-center gap-2 rounded-lg bg-navy-950/85 px-3 py-2 text-paper shadow-lg backdrop-blur">
+              <span className={`h-2 w-2 rounded-full ${tile.dot}`} aria-hidden="true" />
+              {tile.text}
+            </span>
+            <div className="flex flex-col gap-1.5">
+              <button type="button" className="icon-btn" aria-label="Zoom in" onClick={() => api.current?.zoomIn()}>
+                <Icon name="plus" />
+              </button>
+              <button type="button" className="icon-btn" aria-label="Zoom out" onClick={() => api.current?.zoomOut()}>
+                <Icon name="minus" />
+              </button>
+              <button type="button" className="icon-btn" aria-label="Reset map view" title="Reset map view" onClick={() => request('overview')}>
+                <Icon name="reset" />
               </button>
               <button
                 type="button"
-                className="btn min-h-11 px-4 py-2 text-sm text-mist hover:text-foam"
-                onClick={() => setTileNoticeHidden(true)}
+                className="icon-btn"
+                aria-pressed={night}
+                aria-label={night ? 'Day chart colours' : 'Night chart colours'}
+                title="Day / night chart"
+                onClick={() => setNight((n) => !n)}
               >
+                <Icon name={night ? 'sun' : 'moon'} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* cursor readout (pointer devices) */}
+        {cursor && (
+          <p className="t-mono pointer-events-none absolute bottom-10 left-3 z-[600] hidden rounded-lg bg-navy-950/85 px-2.5 py-1.5 text-[0.78rem] text-mist [@media(pointer:fine)]:block">
+            {formatHemisphere(cursor.lat, 'latitude', 4)} · {formatHemisphere(cursor.lng, 'longitude', 4)}
+          </p>
+        )}
+
+        {/* desktop telemetry card */}
+        <div className="absolute bottom-8 right-3 z-[600] hidden w-[23rem] lg:block">{telemetryCard}</div>
+
+        {(tileStatus === 'failed' || tileStatus === 'partial') && !noticeHidden && (
+          <div role="alert" className="absolute bottom-10 left-3 right-16 z-[650] max-w-md rounded-xl bg-navy-950/95 p-3 shadow-xl ring-1 ring-white/15 sm:p-4 lg:right-auto">
+            <p className="t-label flex items-center gap-2 text-paper">
+              <Icon name="wifi-off" size={16} />
+              {tileStatus === 'failed' ? 'Map tiles could not load' : 'Some map tiles could not load'}
+            </p>
+            <p className="t-small mt-1 text-mist">
+              Check the internet connection. Markers, coordinates, copying and Google Maps links still work.
+            </p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setRetryKey((k) => k + 1)}>
+                <Icon name="refresh" size={16} />
+                Retry
+              </button>
+              <button type="button" className="btn btn-sm text-fog hover:text-paper" onClick={() => setNoticeHidden(true)}>
                 Dismiss
               </button>
             </div>
           </div>
         )}
-      </div>
+      </section>
 
-      {/* ------------------ Panel ------------------ */}
+      {/* =============================== Rail =============================== */}
       <section
         aria-labelledby="map-title"
-        className="order-2 bg-abyss px-5 pb-[max(2.5rem,env(safe-area-inset-bottom))] pt-7 md:px-8 lg:order-1 lg:overflow-y-auto lg:border-r lg:border-mist/15 lg:pt-9"
+        className="order-2 border-white/8 bg-navy-950 pb-[max(2.5rem,env(safe-area-inset-bottom))] lg:order-1 lg:min-h-0 lg:overflow-y-auto lg:border-r"
       >
-        <h1 id="map-title" className="type-heading text-[clamp(1.9rem,4vw,2.6rem)] text-foam">
-          GPS Map
-        </h1>
-        <p className="mt-2 font-serif text-[1.02rem] leading-relaxed text-mist">
-          Sample buoy positions off the Muscat coast. Select a buoy or enter your own coordinates to
-          see how a reported position would appear.
-        </p>
+        <div className="grid gap-6 px-5 pt-6 md:px-8 lg:px-6 lg:pt-7">
+          <header>
+            <h1 id="map-title" className="t-h2 text-paper">
+              GPS Map
+            </h1>
+            <p className="t-small mt-2 text-mist">
+              Marine tracking dashboard. Select a buoy to see its last known position and the
+              telemetry a real device would report.
+            </p>
+          </header>
 
-        {/* Sample buoys */}
-        <h2 className="type-label mt-7 text-[0.95rem] text-mist">Sample buoys</h2>
-        <ul className="mt-2 grid gap-2">
-          {SAMPLE_BUOYS.map((b) => {
-            const isSel = selection?.kind === 'sample' && selection.id === b.id
-            return (
-              <li key={b.id}>
-                <button
-                  type="button"
-                  aria-pressed={isSel}
-                  onClick={() => selectBuoy(b.id)}
-                  className={`group flex min-h-14 w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-left transition-colors ${
-                    isSel
-                      ? 'bg-buoy text-ink'
-                      : 'bg-deep/60 text-foam shadow-[inset_0_0_0_1px_rgb(169_195_204/0.18)] hover:bg-deep'
-                  }`}
-                >
-                  <BuoyGlyph className="h-9 w-7 shrink-0" />
-                  <span className="min-w-0 flex-1">
-                    <span className="type-label block text-[1rem]">{b.label}</span>
-                    <span className={`tabular block truncate text-[0.85rem] ${isSel ? 'text-ink/75' : 'text-mist'}`}>
-                      {formatDecimal(b.lat, 3)}, {formatDecimal(b.lng, 3)}
-                    </span>
-                  </span>
-                  {isSel && <span className="type-label text-[0.8rem]">Selected</span>}
-                </button>
-              </li>
-            )
-          })}
-        </ul>
+          <dl className="grid grid-cols-2 gap-2">
+            <div className="rounded-xl bg-white/[0.04] p-3">
+              <dt className="t-label text-fog">Data source</dt>
+              <dd className="mt-1 text-[0.9rem] text-paper">{telemetry.source}</dd>
+            </div>
+            <div className="rounded-xl bg-white/[0.04] p-3">
+              <dt className="t-label text-fog">Live devices</dt>
+              <dd className="mt-1 text-[0.9rem] text-paper">{telemetry.isDemo ? 'None connected' : buoys.length}</dd>
+            </div>
+          </dl>
+          {telemetry.isDemo && <DemoNotice className="justify-center shadow-none" />}
 
-        {/* Readout */}
-        <div className="mt-6 rounded-xl bg-deep p-4 shadow-[inset_0_0_0_1px_rgb(127_209_199/0.22)]" aria-live="polite">
-          {active ? (
-            <>
-              <h2 className="type-heading text-xl text-buoy">{active.title}</h2>
-              <p className="mt-0.5 font-serif text-[0.92rem] text-mist">{active.note}</p>
-              <dl className="tabular mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-[1rem]">
-                <dt className="type-label text-mist">Latitude</dt>
-                <dd className="select-all text-foam">
-                  {formatDecimal(active.lat)}{' '}
-                  <span className="text-mist">({formatHemisphere(active.lat, 'latitude')})</span>
-                </dd>
-                <dt className="type-label text-mist">Longitude</dt>
-                <dd className="select-all text-foam">
-                  {formatDecimal(active.lng)}{' '}
-                  <span className="text-mist">({formatHemisphere(active.lng, 'longitude')})</span>
-                </dd>
-              </dl>
-              <div className="mt-4 flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  className="btn btn-buoy min-h-11 px-4 py-2 text-[0.95rem]"
-                  onClick={() => copy(formatPair(active.lat, active.lng))}
-                >
-                  <svg viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true">
-                    <rect x="8" y="8" width="12" height="12" rx="2" />
-                    <path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3" />
-                  </svg>
-                  Copy coordinates
-                </button>
-                <span role="status" className="type-label text-[0.9rem] text-seafoam">
-                  {copyState === 'copied' && 'Coordinates copied'}
-                  {copyState === 'failed' && (
-                    <span className="text-alert">Couldn’t copy. Select the numbers and copy them manually.</span>
-                  )}
-                </span>
+          {/* mobile telemetry */}
+          <div className="lg:hidden">{telemetryCard}</div>
+
+          <div>
+            <div className="flex items-baseline justify-between">
+              <h2 className="t-label text-fog">Fleet</h2>
+              <span className="t-mono t-small text-fog">{buoys.length} buoys</span>
+            </div>
+            {telemetry.status === 'error' && <p className="t-small mt-2 text-alert">Could not load buoys: {telemetry.message}</p>}
+            <ul className="mt-2 grid gap-2">
+              {buoys.map((b) => {
+                const on = selection?.kind === 'buoy' && selection.id === b.deviceId
+                return (
+                  <li key={b.deviceId}>
+                    <button
+                      type="button"
+                      aria-pressed={on}
+                      aria-label={`${b.label}, ${b.deviceId}`}
+                      onClick={() => selectBuoy(b.deviceId)}
+                      className={`flex min-h-16 w-full items-center gap-3 rounded-xl px-3.5 py-3 text-left transition-colors ${
+                        on ? 'bg-paper text-ink' : 'bg-white/[0.04] text-paper shadow-[inset_0_0_0_1px_rgb(194_204_213/0.08)] hover:bg-white/[0.07]'
+                      }`}
+                    >
+                      <span className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${on ? 'bg-ink' : 'bg-white/[0.06]'}`}>
+                        <span className="h-3 w-3 rounded-full bg-buoy ring-2 ring-navy-950" />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-baseline justify-between gap-2">
+                          <span className="font-semibold">{b.label}</span>
+                          <span className={`t-mono text-[0.72rem] ${on ? 'text-ink/60' : 'text-fog'}`}>{b.deviceId}</span>
+                        </span>
+                        <span className={`t-mono block text-[0.8rem] ${on ? 'text-ink/70' : 'text-mist'}`}>
+                          {formatDecimal(b.lat, 4)}, {formatDecimal(b.lng, 4)}
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
+
+          <form onSubmit={onSubmit} noValidate aria-labelledby={`${uid}-form`}>
+            <h2 id={`${uid}-form`} className="t-label text-fog">
+              Enter coordinates
+            </h2>
+            <p className="t-small mt-1 text-fog">Decimal degrees. Use a minus sign for south and west.</p>
+            <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
+              <div>
+                <label htmlFor={`${uid}-lat`} className="t-label text-paper">
+                  Latitude
+                </label>
+                <input
+                  ref={latRef}
+                  id={`${uid}-lat`}
+                  name="latitude"
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="23.6100"
+                  value={latText}
+                  onChange={(e) => {
+                    setLatText(e.target.value)
+                    if (errors.lat) setErrors((x) => ({ ...x, lat: null }))
+                  }}
+                  aria-invalid={!!errors.lat}
+                  aria-describedby={errors.lat ? latErr : undefined}
+                  className={input(!!errors.lat)}
+                />
+                {errors.lat && (
+                  <p id={latErr} className="t-small mt-1.5 font-medium text-alert">
+                    {errors.lat}
+                  </p>
+                )}
               </div>
-            </>
-          ) : (
-            <>
-              <h2 className="type-heading text-lg text-foam">No position selected</h2>
-              <p className="mt-1 font-serif text-[0.98rem] text-mist">
-                Choose a sample buoy, tap a marker on the map, or enter coordinates below.
-              </p>
-            </>
-          )}
-        </div>
+              <div>
+                <label htmlFor={`${uid}-lng`} className="t-label text-paper">
+                  Longitude
+                </label>
+                <input
+                  ref={lngRef}
+                  id={`${uid}-lng`}
+                  name="longitude"
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="58.5900"
+                  value={lngText}
+                  onChange={(e) => {
+                    setLngText(e.target.value)
+                    if (errors.lng) setErrors((x) => ({ ...x, lng: null }))
+                  }}
+                  aria-invalid={!!errors.lng}
+                  aria-describedby={errors.lng ? lngErr : undefined}
+                  className={input(!!errors.lng)}
+                />
+                {errors.lng && (
+                  <p id={lngErr} className="t-small mt-1.5 font-medium text-alert">
+                    {errors.lng}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button type="submit" className="btn btn-primary">
+                <Icon name="pin" size={18} />
+                Show on Map
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={() => request('overview')}>
+                Reset map view
+              </button>
+            </div>
+          </form>
 
-        {/* Manual entry */}
-        <form onSubmit={onSubmit} noValidate className="mt-7" aria-labelledby={`${uid}-form-title`}>
-          <h2 id={`${uid}-form-title`} className="type-label text-[0.95rem] text-mist">
-            Enter coordinates
-          </h2>
-          <p className="mt-1 font-serif text-[0.93rem] text-mist/90">
-            Decimal degrees. Use a minus sign for south and west.
+          <p className="t-small text-fog">
+            Nothing on this page comes from a real device or updates live. Sample positions were
+            chosen offshore of Muscat and checked to be in the sea. A future backend can replace the
+            demonstration data through the telemetry provider without changing this dashboard.
           </p>
-          <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
-            <div>
-              <label htmlFor={`${uid}-lat`} className="type-label text-[0.95rem] text-foam">
-                Latitude
-              </label>
-              <input
-                ref={latRef}
-                id={`${uid}-lat`}
-                name="latitude"
-                type="text"
-                inputMode="text"
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="23.6100"
-                value={latText}
-                onChange={(e) => {
-                  setLatText(e.target.value)
-                  if (errors.lat) setErrors((er) => ({ ...er, lat: null }))
-                }}
-                aria-invalid={!!errors.lat}
-                aria-describedby={errors.lat ? latErrId : undefined}
-                className={inputClass(!!errors.lat)}
-              />
-              {errors.lat && (
-                <p id={latErrId} className="mt-1.5 text-[0.9rem] font-semibold text-alert">
-                  {errors.lat}
-                </p>
-              )}
-            </div>
-            <div>
-              <label htmlFor={`${uid}-lng`} className="type-label text-[0.95rem] text-foam">
-                Longitude
-              </label>
-              <input
-                ref={lngRef}
-                id={`${uid}-lng`}
-                name="longitude"
-                type="text"
-                inputMode="text"
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="58.5900"
-                value={lngText}
-                onChange={(e) => {
-                  setLngText(e.target.value)
-                  if (errors.lng) setErrors((er) => ({ ...er, lng: null }))
-                }}
-                aria-invalid={!!errors.lng}
-                aria-describedby={errors.lng ? lngErrId : undefined}
-                className={inputClass(!!errors.lng)}
-              />
-              {errors.lng && (
-                <p id={lngErrId} className="mt-1.5 text-[0.9rem] font-semibold text-alert">
-                  {errors.lng}
-                </p>
-              )}
-            </div>
-          </div>
-          <div className="mt-5 flex flex-wrap gap-3">
-            <button type="submit" className="btn btn-buoy">
-              Show on Map
-            </button>
-            <button type="button" className="btn btn-line" onClick={resetView}>
-              Reset map view
-            </button>
-          </div>
-        </form>
-
-        <p className="mt-8 font-serif text-[0.9rem] leading-relaxed text-mist/90">
-          None of these markers comes from a real device and nothing here updates live. In the full
-          concept, a communication link (not yet chosen) would deliver the buoy’s position to the
-          fisherman.
-        </p>
+        </div>
       </section>
     </div>
   )

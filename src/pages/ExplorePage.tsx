@@ -1,14 +1,14 @@
-import BuoyViewer from '../features/buoy3d/BuoyViewer'
+import BuoyStudio from '../features/buoy/BuoyStudio'
 import { usePageMeta } from '../hooks/usePageMeta'
 
 export default function ExplorePage() {
   usePageMeta(
-    'Explore the Buoy — interactive 3D model',
-    'Rotate, zoom and take apart a 3D concept model of the Smart GPS Buoy. Switch between assembled and exploded views, day and night, and learn what each component does.',
+    'Explore the Buoy — interactive engineering studio',
+    'Inspect the Smart GPS Buoy concept in 3D: assembled, exploded, cutaway and wiring views, opening housing, day and night lighting, and every proposed internal component.',
   )
   return (
-    <div className="flex flex-1 flex-col bg-abyss lg:min-h-[calc(100svh-4rem)]">
-      <BuoyViewer />
+    <div className="flex flex-1 flex-col bg-abyss">
+      <BuoyStudio />
     </div>
   )
 }

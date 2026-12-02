@@ -1,26 +1,23 @@
 import { useEffect, useMemo, useRef } from 'react'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
-import { MapContainer, Marker, TileLayer, ZoomControl, useMap, useMapEvents } from 'react-leaflet'
-import { MUSCAT_BOUNDS, type SampleBuoy } from './sampleBuoys'
+import { MapContainer, Marker, TileLayer, useMap, useMapEvents } from 'react-leaflet'
+import type { BuoyTelemetry } from '../telemetry/types'
+import { MUSCAT_BOUNDS } from './coordinates'
 
-export type TileStatus = 'loading' | 'ok' | 'failed'
+export type TileStatus = 'loading' | 'ok' | 'partial' | 'failed'
 
 export type ViewRequest =
-  | {
-      kind: 'point'
-      lat: number
-      lng: number
-      zoom: number
-      /** Changes every time a new view is requested, even to the same place. */
-      key: number
-    }
+  | { kind: 'point'; lat: number; lng: number; zoom: number; key: number; offsetX?: number }
   | { kind: 'overview'; key: number }
 
-const FIT_OPTIONS: L.FitBoundsOptions = { padding: [28, 28] }
+export interface MapApi {
+  zoomIn: () => void
+  zoomOut: () => void
+}
 
 interface MapViewProps {
-  buoys: SampleBuoy[]
+  buoys: BuoyTelemetry[]
   selectedId: string | null
   customPoint: { lat: number; lng: number } | null
   customSelected: boolean
@@ -30,46 +27,44 @@ interface MapViewProps {
   onSelectBuoy: (id: string) => void
   onSelectCustom: () => void
   onTileStatus: (status: TileStatus) => void
+  onCursor: (pos: { lat: number; lng: number } | null) => void
+  onReady: (api: MapApi) => void
 }
 
-const BUOY_SVG = `<svg viewBox="0 0 34 46" aria-hidden="true"><rect x="14.5" y="1" width="5" height="5" rx="1.8" fill="#f2f5f4" stroke="#04202f" stroke-width=".8"/><path d="M5.5 14 Q17 3 28.5 14Z" fill="#a8dbe2" stroke="#04202f" stroke-width=".8"/><rect x="6" y="13" width="22" height="2.4" rx="1" fill="#1a2a36"/><path d="M3.5 15.4 H30.5 Q33 24 28 31 Q23 36.5 17 36.5 Q11 36.5 6 31 Q1 24 3.5 15.4Z" fill="#f5c400" stroke="#04202f" stroke-width="1.4"/><rect x="4" y="19.4" width="26" height="2.6" fill="#0f7f7b"/><rect x="16" y="36" width="2" height="4" fill="#c9ced3"/><circle cx="17" cy="42" r="2.8" fill="none" stroke="#04202f" stroke-width="1.8"/></svg>`
+const FIT: L.FitBoundsOptions = { padding: [36, 36] }
 
-const PIN_SVG = `<svg viewBox="0 0 30 42" aria-hidden="true"><path d="M15 41 C15 41 2 25 2 15 A13 13 0 0 1 28 15 C28 25 15 41 15 41Z" fill="#7fd1c7" stroke="#04202f" stroke-width="2"/><circle cx="15" cy="15" r="5" fill="#04202f"/></svg>`
+function escapeHtml(s: string) {
+  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
+}
 
-function buoyIcon(label: string, selected: boolean) {
+function pinIcon(label: string, selected: boolean, custom = false) {
   return L.divIcon({
     className: 'buoy-marker',
-    html: `<div class="buoy-pin${selected ? ' is-selected' : ''}">${BUOY_SVG}<span class="pin-label">${label}</span></div>`,
-    iconSize: [44, 56],
-    iconAnchor: [22, 48],
+    html: `<div class="track-pin${selected ? ' is-selected' : ''}${custom ? ' is-custom' : ''}"><span class="dot"></span><span class="tag">${escapeHtml(label)}</span></div>`,
+    iconSize: [48, 48],
+    iconAnchor: [24, 24],
   })
 }
 
-function customIcon(selected: boolean) {
-  return L.divIcon({
-    className: 'buoy-marker',
-    html: `<div class="buoy-pin custom-pin${selected ? ' is-selected' : ''}">${PIN_SVG}<span class="pin-label">Your point</span></div>`,
-    iconSize: [44, 56],
-    iconAnchor: [22, 46],
-  })
-}
-
-/** Moves the map whenever the dashboard asks for a new view. */
 function ViewController({ request, reducedMotion }: { request: ViewRequest | null; reducedMotion: boolean }) {
   const map = useMap()
   useEffect(() => {
     if (!request) return
     if (request.kind === 'overview') {
-      if (reducedMotion) map.fitBounds(MUSCAT_BOUNDS, { ...FIT_OPTIONS, animate: false })
-      else map.flyToBounds(MUSCAT_BOUNDS, { ...FIT_OPTIONS, duration: 0.9 })
+      if (reducedMotion) map.fitBounds(MUSCAT_BOUNDS, { ...FIT, animate: false })
+      else map.flyToBounds(MUSCAT_BOUNDS, { ...FIT, duration: 0.9 })
       return
     }
-    const target = L.latLng(request.lat, request.lng)
+    let target = L.latLng(request.lat, request.lng)
+    if (request.offsetX) {
+      // keep the point clear of the floating telemetry card on wide screens
+      const p = map.project(target, request.zoom).add([request.offsetX, 0])
+      target = map.unproject(p, request.zoom)
+    }
     if (reducedMotion) map.setView(target, request.zoom, { animate: false })
     else map.flyTo(target, request.zoom, { duration: 0.9 })
   }, [request, reducedMotion, map])
 
-  // Make sure Leaflet measures its container after layout settles
   useEffect(() => {
     const id = window.setTimeout(() => map.invalidateSize(), 60)
     const ro = new ResizeObserver(() => map.invalidateSize())
@@ -82,50 +77,42 @@ function ViewController({ request, reducedMotion }: { request: ViewRequest | nul
   return null
 }
 
-/**
- * Scroll-wheel zoom is off until the map is clicked or focused, so that
- * scrolling the page never gets trapped by the map.
- */
-function WheelGate() {
+/** Scroll-wheel zoom only after the map is clicked or focused, so page scrolling is never trapped. */
+function Interaction({ onCursor, onReady }: { onCursor: MapViewProps['onCursor']; onReady: MapViewProps['onReady'] }) {
   const map = useMapEvents({
     click: () => map.scrollWheelZoom.enable(),
-    mouseout: () => map.scrollWheelZoom.disable(),
+    mouseout: () => {
+      map.scrollWheelZoom.disable()
+      onCursor(null)
+    },
+    mousemove: (e) => onCursor({ lat: e.latlng.lat, lng: e.latlng.lng }),
   })
   useEffect(() => {
+    onReady({ zoomIn: () => map.zoomIn(), zoomOut: () => map.zoomOut() })
     const el = map.getContainer()
     const on = () => map.scrollWheelZoom.enable()
     const off = () => map.scrollWheelZoom.disable()
     el.addEventListener('focus', on)
     el.addEventListener('blur', off)
+    const scale = L.control.scale({ position: 'bottomleft', imperial: false, maxWidth: 120 }).addTo(map)
     return () => {
       el.removeEventListener('focus', on)
       el.removeEventListener('blur', off)
+      scale.remove()
     }
-  }, [map])
+  }, [map, onReady])
   return null
 }
 
-export default function MapView({
-  buoys,
-  selectedId,
-  customPoint,
-  customSelected,
-  viewRequest,
-  reducedMotion,
-  retryKey,
-  onSelectBuoy,
-  onSelectCustom,
-  onTileStatus,
-}: MapViewProps) {
+export default function MapView(props: MapViewProps) {
+  const { buoys, selectedId, customPoint, customSelected, viewRequest, reducedMotion, retryKey, onTileStatus } = props
   const counts = useRef({ ok: 0, err: 0 })
 
-  // Reset counters on retry
   useEffect(() => {
     counts.current = { ok: 0, err: 0 }
     onTileStatus('loading')
   }, [retryKey, onTileStatus])
 
-  // Browsers report going offline; treat that as a tile failure straight away
   useEffect(() => {
     const off = () => onTileStatus('failed')
     window.addEventListener('offline', off)
@@ -137,11 +124,12 @@ export default function MapView({
     () => ({
       tileload: () => {
         counts.current.ok += 1
-        if (counts.current.ok === 1) onTileStatus('ok')
+        onTileStatus(counts.current.err > 0 ? 'partial' : 'ok')
       },
       tileerror: () => {
         counts.current.err += 1
         if (counts.current.ok === 0 && counts.current.err >= 3) onTileStatus('failed')
+        else if (counts.current.ok > 0) onTileStatus('partial')
       },
     }),
     [onTileStatus],
@@ -150,7 +138,7 @@ export default function MapView({
   return (
     <MapContainer
       bounds={MUSCAT_BOUNDS}
-      boundsOptions={FIT_OPTIONS}
+      boundsOptions={FIT}
       minZoom={3}
       maxZoom={18}
       zoomControl={false}
@@ -165,24 +153,25 @@ export default function MapView({
         url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
         attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
         maxZoom={19}
+        className="chart-tiles"
+        referrerPolicy="strict-origin-when-cross-origin"
         eventHandlers={tileEvents}
       />
-      <ZoomControl position="bottomright" zoomInTitle="Zoom in" zoomOutTitle="Zoom out" />
       <ViewController request={viewRequest} reducedMotion={reducedMotion} />
-      <WheelGate />
+      <Interaction onCursor={props.onCursor} onReady={props.onReady} />
 
       {buoys.map((b) => {
-        const isSel = b.id === selectedId
+        const sel = b.deviceId === selectedId
         return (
           <Marker
-            key={b.id}
+            key={b.deviceId}
             position={[b.lat, b.lng]}
-            icon={buoyIcon(b.label, isSel)}
-            title={`${b.label} (sample position)`}
-            alt={`${b.label} sample marker`}
-            zIndexOffset={isSel ? 1000 : 0}
+            icon={pinIcon(b.label, sel)}
+            title={`${b.label}${b.isDemo ? ' (demo position)' : ''}`}
+            alt={`${b.label} marker`}
+            zIndexOffset={sel ? 1000 : 0}
             keyboard
-            eventHandlers={{ click: () => onSelectBuoy(b.id) }}
+            eventHandlers={{ click: () => props.onSelectBuoy(b.deviceId) }}
           />
         )
       })}
@@ -190,12 +179,12 @@ export default function MapView({
         <Marker
           key="custom"
           position={[customPoint.lat, customPoint.lng]}
-          icon={customIcon(customSelected)}
+          icon={pinIcon('Your point', customSelected, true)}
           title="Your coordinates"
           alt="Marker at the coordinates you entered"
           zIndexOffset={customSelected ? 1100 : 500}
           keyboard
-          eventHandlers={{ click: onSelectCustom }}
+          eventHandlers={{ click: props.onSelectCustom }}
         />
       )}
     </MapContainer>

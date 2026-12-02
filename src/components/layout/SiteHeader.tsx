@@ -54,15 +54,15 @@ export default function SiteHeader() {
   }, [open])
 
   return (
-    <header className="sticky top-0 z-[1100] bg-abyss/95 pt-[env(safe-area-inset-top)] backdrop-blur supports-[backdrop-filter]:bg-abyss/85">
-      <div className="mx-auto flex h-16 max-w-[110rem] items-center justify-between gap-4 px-[max(1.25rem,env(safe-area-inset-left))] pr-[max(1.25rem,env(safe-area-inset-right))] md:px-8">
+    <header className="sticky top-0 z-[1100] border-b border-white/[0.06] bg-abyss/90 pt-[env(safe-area-inset-top)] backdrop-blur-xl supports-[backdrop-filter]:bg-abyss/72">
+      <div className="shell flex h-16 items-center justify-between gap-4">
         <Link
           to="/"
-          className="group flex min-h-11 items-center gap-2.5 text-foam no-underline"
+          className="group flex min-h-11 items-center gap-2.5 text-paper no-underline"
           aria-label="Smart GPS Buoy, home"
         >
-          <BuoyGlyph className="h-9 w-7 transition-transform duration-300 group-hover:-translate-y-0.5" />
-          <span className="type-heading text-[1.05rem] leading-none sm:text-lg">
+          <BuoyGlyph className="h-8 w-6 transition-transform duration-300 group-hover:-translate-y-0.5" />
+          <span className="text-[1.02rem] font-semibold leading-none tracking-[-0.015em]">
             Smart GPS Buoy
           </span>
         </Link>
@@ -75,10 +75,10 @@ export default function SiteHeader() {
                   to={item.to}
                   end={item.to === '/'}
                   className={({ isActive }) =>
-                    `type-label relative flex min-h-11 items-center px-3.5 text-[0.95rem] no-underline transition-colors duration-200 after:absolute after:inset-x-3.5 after:bottom-1.5 after:h-[3px] after:origin-left after:rounded-full after:bg-buoy after:transition-transform after:duration-300 ${
+                    `relative flex min-h-11 items-center px-3.5 text-[0.9rem] font-medium no-underline transition-colors duration-200 after:absolute after:inset-x-3.5 after:bottom-2 after:h-[2px] after:origin-left after:rounded-full after:bg-buoy after:transition-transform after:duration-300 ${
                       isActive
-                        ? 'text-foam after:scale-x-100'
-                        : 'text-mist after:scale-x-0 hover:text-foam hover:after:scale-x-50'
+                        ? 'text-paper after:scale-x-100'
+                        : 'text-fog after:scale-x-0 hover:text-paper'
                     }`
                   }
                 >
@@ -92,7 +92,7 @@ export default function SiteHeader() {
         <button
           ref={menuButton}
           type="button"
-          className="relative -mr-2 flex h-12 w-12 items-center justify-center rounded-full text-foam hover:bg-foam/10 nav:hidden"
+          className="relative -mr-2 flex h-12 w-12 items-center justify-center rounded-full text-paper hover:bg-white/10 nav:hidden"
           aria-expanded={open}
           aria-controls="mobile-menu"
           aria-label={open ? 'Close menu' : 'Open menu'}
@@ -123,14 +123,14 @@ export default function SiteHeader() {
         <nav aria-label="Main mobile" className="flex min-h-full flex-col px-6 pb-[max(2rem,env(safe-area-inset-bottom))] pt-6">
           <ul className="flex flex-col">
             {NAV_ITEMS.map((item, i) => (
-              <li key={item.to} className="border-b border-mist/15">
+              <li key={item.to} className="border-b border-white/10">
                 <NavLink
                   to={item.to}
                   end={item.to === '/'}
                   style={{ animationDelay: `${i * 45}ms` }}
                   className={({ isActive }) =>
-                    `anim-rise type-heading flex min-h-[4rem] items-center justify-between gap-4 text-[clamp(1.6rem,7vw,2.4rem)] no-underline ${
-                      isActive ? 'text-buoy' : 'text-foam'
+                    `reveal t-h2 flex min-h-[4.25rem] items-center justify-between gap-4 no-underline ${
+                      isActive ? 'text-buoy' : 'text-paper'
                     }`
                   }
                 >
@@ -138,7 +138,7 @@ export default function SiteHeader() {
                     <>
                       <span>{item.label}</span>
                       {isActive && (
-                        <span className="type-label text-sm font-semibold text-mist">You are here</span>
+                        <span className="t-label text-fog">You are here</span>
                       )}
                     </>
                   )}
@@ -146,7 +146,7 @@ export default function SiteHeader() {
               </li>
             ))}
           </ul>
-          <p className="mt-auto pt-10 font-serif text-base leading-relaxed text-mist">
+          <p className="t-small mt-auto pt-10 text-fog">
             A student innovation concept from the University of Technology and Applied Sciences,
             Muscat.
           </p>
